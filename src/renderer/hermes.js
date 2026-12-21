@@ -10,15 +10,17 @@ const PROFILE_SCOPE_KEY = (connectionId) => `t3rmes:profile-scope:${connectionId
 const LAST_PROFILE_KEY = (connectionId) => `t3rmes:last-profile:${connectionId}`;
 const LIVE_BUSY = new Set(['working', 'starting', 'waiting']);
 
-function isSessionNotFound(error) {
+function needsResume(error) {
   const message = (error instanceof Error ? error.message : String(error ?? ''))
     .trim()
     .replace(/^Error invoking remote method '[^']+':\s*Error:\s*/i, '')
     .replace(/^Error:\s*/i, '');
-  return /^(?:4001\s*[:,-]?\s*)?session not found[.!]?$/i.test(message);
+  return /\bresume required\b/i.test(message) || /^(?:4001\s*[:,-]?\s*)?session not found[.!]?$/i.test(message);
 }
 
 const profileParam = (profile) => (profile ? { profile } : {});
+
+const sessionParams = (sessionId, profile) => ({ session_id: sessionId, ...profileParam(profile) });
 
 let nextKey = 1;
 const newThread = (fields = {}) => ({
@@ -96,18 +98,18 @@ const readDataUrl = (file) =>
   });
 
 // Stage one composer attachment on a live session. Bytes, not paths, so remote runtimes work.
-async function uploadAttachment(sessionId, attachment) {
+async function uploadAttachment(session, attachment) {
   const dataUrl = await readDataUrl(attachment.file);
   if (attachment.kind === 'image') {
     const result = await bridge.request('image.attach_bytes', {
-      session_id: sessionId,
+      ...session,
       content_base64: dataUrl.slice(dataUrl.indexOf(',') + 1),
       filename: attachment.name,
     });
     if (!result?.attached) throw new Error(result?.message || `Could not attach ${attachment.name}`);
     return null;
   }
-  const result = await bridge.request('file.attach', { session_id: sessionId, name: attachment.name, data_url: dataUrl });
+  const result = await bridge.request('file.attach', { ...session, name: attachment.name, data_url: dataUrl });
   if (!result?.attached || !result.ref_text) throw new Error(result?.message || `Could not attach ${attachment.name}`);
   return result.ref_text;
 }
@@ -411,7 +413,7 @@ export function useHermes() {
       const byStored = new Map((rows || []).map((row) => [row.id, row]));
       const merged = current.map((t) => {
         const row = t.storedId && byStored.get(t.storedId);
-        let next = row ? { ...t, ...fromSessionRow(row) } : t;
+        let next = row ? { ...t, ...fromSessionRow(row), profile: row.profile || t.profile } : t;
         byStored.delete(t.storedId);
         if (live && next.storedId) {
           const liveStatus = LIVE_BUSY.has(live.get(next.storedId)) ? live.get(next.storedId) : null;
@@ -498,6 +500,12 @@ export function useHermes() {
     bridge.connections.list().then(setConnections);
     const offState = bridge.onState(({ connectionId, state, error }) => {
       setConnections((current) => ({ ...current, active: connectionId, state, error }));
+      // Runtime subscriptions belong to the socket. Keep the durable ID for resume.
+      if (state !== 'ready') {
+        setThreads((current) => current.map((t) =>
+          t.sessionId && t.storedId ? { ...t, sessionId: null, running: false, runningSince: null } : t,
+        ));
+      }
     });
     let refreshTimer = null;
     const offEvent = bridge.onEvent(({ session_id: sessionId, type, payload }) => {
@@ -663,7 +671,7 @@ export function useHermes() {
       updateThread(key, (t) => ({ ...t, loading: true }));
       try {
         const [result, stored] = await Promise.all([
-          bridge.request('session.resume', { session_id: thread.storedId, ...profileParam(thread.profile) }),
+          bridge.request('session.resume', sessionParams(thread.storedId, thread.profile)),
           bridge.sessions.messages(thread.storedId, thread.profile).catch(() => null),
         ]);
         updateThread(key, (t) => ({
@@ -676,11 +684,16 @@ export function useHermes() {
           messages: withHandoffs(historyToMessages(result.messages), stored?.messages ?? stored?.data),
         }));
       } catch (error) {
-        updateThread(key, (t) => ({ ...t, loading: false, messages: [{ role: 'error', text: error.message }] }));
+        updateThread(key, (t) => ({ ...t, loading: false, messages: [...t.messages, { role: 'error', text: error.message }] }));
       }
     },
     [updateThread],
   );
+
+  // Re-subscribe the open thread on reconnect. Others resume when selected.
+  useEffect(() => {
+    if (isReady) selectThread(activeKeyRef.current);
+  }, [isReady, selectThread]);
 
   const createThread = useCallback(() => {
     const fresh = newThread({ profile: newThreadProfileRef.current() });
@@ -708,7 +721,7 @@ export function useHermes() {
     try {
       const result = await bridge.request(
         'model.options',
-        thread?.sessionId ? { session_id: thread.sessionId } : profileParam(thread?.profile),
+        thread?.sessionId ? sessionParams(thread.sessionId, thread.profile) : profileParam(thread?.profile),
       );
       setModelOptions({ providers: result?.providers || [], loading: false });
       setDefaults((current) => ({ ...current, model: result?.model || current.model, provider: result?.provider || current.provider }));
@@ -743,16 +756,15 @@ export function useHermes() {
   );
 
   const resumeThread = useCallback(
-    async (key, storedId) => {
-      const profile = threadsRef.current.find((t) => t.key === key)?.profile;
-      const result = await bridge.request('session.resume', { session_id: storedId, ...profileParam(profile) });
+    async (key, storedId, profile) => {
+      const result = await bridge.request('session.resume', sessionParams(storedId, profile));
       if (!result?.session_id) throw new Error('Hermes did not return a runtime session ID.');
       updateThread(key, (t) => ({
         ...t,
         sessionId: result.session_id,
         ...infoFields(t, result.info),
-        running: Boolean(result.running),
-        runningSince: result.running ? t.runningSince ?? Date.now() : t.runningSince,
+        // The optimistic send stays busy until its own completion event.
+        running: true,
       }));
       return result.session_id;
     },
@@ -772,7 +784,7 @@ export function useHermes() {
       const previous = thread.runtime;
       updateThread(key, (t) => ({ ...t, runtime: { ...t.runtime, ...value } }));
       try {
-        const result = await bridge.request('config.set', { session_id: thread.sessionId, ...request });
+        const result = await bridge.request('config.set', { ...sessionParams(thread.sessionId, thread.profile), ...request });
         if (result?.confirm_required) {
           updateThread(key, (t) => ({ ...t, runtime: previous }));
           return result;
@@ -826,9 +838,11 @@ export function useHermes() {
       if (thread.archived) patchThread(key, { archived: false });
       try {
         let sessionId = thread.sessionId;
+        let storedId = thread.storedId;
+        const profile = sessionId || storedId ? thread.profile : thread.profile || newThreadProfileRef.current();
+        if (!sessionId && storedId) sessionId = await resumeThread(key, storedId, profile);
         if (!sessionId) {
           const { model, provider, effort, fast } = thread.pending;
-          const profile = thread.profile || newThreadProfileRef.current();
           if (profile && connectionId) localStorage.setItem(LAST_PROFILE_KEY(connectionId), profile);
           const created = await bridge.request('session.create', {
             ...profileParam(profile),
@@ -837,6 +851,7 @@ export function useHermes() {
             ...(typeof fast === 'boolean' ? { fast } : {}),
           });
           sessionId = created.session_id;
+          storedId = created.stored_session_id;
           updateThread(key, (t) => {
             const info = infoFields(t, created.info);
             return {
@@ -852,23 +867,23 @@ export function useHermes() {
           });
         }
         const submit = async (liveSessionId) => {
+          const session = sessionParams(liveSessionId, profile);
           const refs = [];
           for (const attachment of attachments) {
-            const ref = await uploadAttachment(liveSessionId, attachment);
+            const ref = await uploadAttachment(session, attachment);
             if (ref) refs.push(ref);
           }
           const prompt =
             [refs.join('\n'), text].filter(Boolean).join('\n\n') ||
             (attachments.some((a) => a.kind === 'image') ? 'What do you see in this image?' : '');
-          return bridge.request('prompt.submit', { session_id: liveSessionId, text: prompt });
+          return bridge.request('prompt.submit', { ...session, text: prompt });
         };
         let result;
         try {
           result = await submit(sessionId);
         } catch (error) {
-          const storedId = threadsRef.current.find((candidate) => candidate.key === key)?.storedId;
-          if (!storedId || !isSessionNotFound(error)) throw error;
-          sessionId = await resumeThread(key, storedId);
+          if (!storedId || !needsResume(error)) throw error;
+          sessionId = await resumeThread(key, storedId, profile);
           result = await submit(sessionId);
         }
         if (result && result.status && result.status !== 'streaming' && result.status !== 'queued') {
@@ -885,7 +900,7 @@ export function useHermes() {
     const thread = threadsRef.current.find((t) => t.key === activeKey);
     if (!thread?.sessionId) return;
     try {
-      await bridge.request('session.interrupt', { session_id: thread.sessionId });
+      await bridge.request('session.interrupt', sessionParams(thread.sessionId, thread.profile));
     } catch {
       updateThread(thread.key, (t) => ({ ...t, running: false, runningSince: null, messages: closeAssistant(t.messages) }));
     }

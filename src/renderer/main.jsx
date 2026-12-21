@@ -1452,7 +1452,7 @@ function ChatView({ thread, connection, connectionState, connectionError, onSign
   const scrollRef = useRef(null);
   const isEmpty = thread.messages.length === 0 && !thread.loading;
   const running = thread.running;
-  const connected = connectionState === 'ready';
+  const composerReady = connectionState === 'ready' && !thread.loading;
 
   // Follow new output only while the reader is at the bottom; a new thread always starts there.
   const stickToBottomRef = useRef(true);
@@ -1479,7 +1479,7 @@ function ChatView({ thread, connection, connectionState, connectionError, onSign
   function submit(event) {
     event?.preventDefault();
     const prompt = draft.trim();
-    if ((!prompt && !attachments.length) || running || !connected) return;
+    if ((!prompt && !attachments.length) || running || !composerReady) return;
     setDraft('');
     setAttachments([]);
     onSend(prompt, attachments);
@@ -1508,16 +1508,16 @@ function ChatView({ thread, connection, connectionState, connectionError, onSign
         })
       }
       running={running}
-      disabled={!connected}
+      disabled={!composerReady}
       onSubmit={submit}
       onStop={onStop}
       modelPicker={
         <>
-        {picker.profiles.length > 1 && <ComposerProfilePicker hermes={picker} thread={thread} disabled={!connected} />}
+        {picker.profiles.length > 1 && <ComposerProfilePicker hermes={picker} thread={thread} disabled={!composerReady} />}
         <ProviderModelPicker
           selection={selection}
           loading={picker.modelOptions.loading}
-          disabled={!connected}
+          disabled={!composerReady}
           onOpen={picker.refreshModels}
           onSelectModel={selectModel}
           onEffort={picker.setEffort}
